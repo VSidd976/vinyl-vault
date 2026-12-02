@@ -1,4 +1,7 @@
+import logging
+
 from django.db.models import ProtectedError
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -6,6 +9,8 @@ from rest_framework.views import APIView
 from vinyl import mixins, models, serializers
 from vinyl.exceptions import error_response
 from vinyl.permissions import IsAdminOrReadOnly, IsAuthenticatedOrReadOnly
+
+logger = logging.getLogger("vinyl")
 
 
 class ArtistList(APIView):
@@ -173,7 +178,16 @@ class LabelDetail(mixins.GetObjectMixin[models.Label], APIView):
 class RecordList(APIView):
     permission_classes = [IsAuthenticatedOrReadOnly]
 
+    @extend_schema(
+        summary="Отримати список усіх платівок",
+        description="Повертає повний каталог вінілових платівок. Доступно без автентефікації",
+        responses={200: serializers.RecordReadSerializer(many=True)},
+        tags=["Records"],
+    )
     def get(self, request):
+        logger.debug(
+            f"Запит на отримання списку платівок від користувача: '{request.user}'"
+        )
         queryset = (
             models.Record.objects.select_related("artist", "label")
             .prefetch_related("genres")
@@ -210,9 +224,23 @@ class RecordList(APIView):
         serializer = serializers.RecordReadSerializer(queryset, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+    @extend_schema(
+        summary="Додати нову платівку",
+        description="Створює нову платівку, Вимагає JWT Bearer токен авторизованого користувача",
+        request="RecordWriteSerializer",
+        responses={
+            201: serializers.RecordReadSerializer,
+            400: OpenApiResponse(description="Помилка валідації вхідних даних"),
+            401: OpenApiResponse(description="Необхідна автентифікація"),
+        },
+        tags=["Records"],
+    )
     def post(self, request):
         serializer = serializers.RecordWriteSerializer(data=request.data)
         if not serializer.is_valid():
+            logger.warning(
+                f"Помилка валідації при створенні платівки користувачем '{request.user.username}': {serializer.errors}"
+            )
             return error_response(
                 message="Помилка валідації даних платівки",
                 details=serializer.errors,
@@ -221,16 +249,28 @@ class RecordList(APIView):
 
         record = serializer.save()
         read_serializer = serializers.RecordReadSerializer(record)
+        logger.info(
+            f"Користувач '{request.user.username}' створив нову платівку ID={record.id} ('{record.title}')"
+        )
         return Response(read_serializer.data, status=status.HTTP_201_CREATED)
 
 
 class RecordDetail(mixins.GetObjectMixin[models.Record], APIView):
     model = models.Record
-    permission_classes = [IsAuthenticatedOrReadOnly]
+    permission_classes = [IsAdminOrReadOnly]
 
+    @extend_schema(
+        summary="Отримати деталі платівки",
+        responses={
+            200: serializers.RecordReadSerializer,
+            404: OpenApiResponse(description="Платівку не знайдено"),
+        },
+        tags=["Records"],
+    )
     def get(self, request, pk):
         record = self.get_object(pk)
         if not record:
+            logger.warning(f"Спроба переглянути неіснуючу платівку ID={pk}")
             return error_response(
                 "Платівку не знайдено", status_code=status.HTTP_404_NOT_FOUND
             )
@@ -238,15 +278,36 @@ class RecordDetail(mixins.GetObjectMixin[models.Record], APIView):
         serializer = serializers.RecordReadSerializer(record)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+    @extend_schema(
+        summary="Оновити платівку",
+        description="Повне оновлення інформації про платівку. Доступно лише адміністраторам (is_staff).",
+        request=serializers.RecordWriteSerializer,
+        responses={
+            200: serializers.RecordReadSerializer,
+            400: OpenApiResponse(description="Помилка валідації"),
+            401: OpenApiResponse(description="Необхідна автентифікація"),
+            403: OpenApiResponse(
+                description="Доступ заборонено (потрібні права адміністратора)"
+            ),
+            404: OpenApiResponse(description="Платівку не знайдено"),
+        },
+        tags=["Records"],
+    )
     def put(self, request, pk):
         record = self.get_object(pk)
         if not record:
+            logger.warning(
+                f"Адміністратор '{request.user.username}' намагався оновити неіснуючу платівку ID={pk}"
+            )
             return error_response(
                 "Платівку не знайдено", status_code=status.HTTP_404_NOT_FOUND
             )
 
         serializer = serializers.RecordWriteSerializer(record, data=request.data)
         if not serializer.is_valid():
+            logger.warning(
+                f"Помилка валідації при оновленні платівки ID={pk}: {serializer.errors}"
+            )
             return error_response(
                 message="Помилка оновлення платівки",
                 details=serializer.errors,
@@ -255,14 +316,32 @@ class RecordDetail(mixins.GetObjectMixin[models.Record], APIView):
 
         update_record = serializer.save()
         read_serializer = serializers.RecordReadSerializer(update_record)
+        logger.info(f"Адміністратор '{request.user.username}' оновив платівку ID={pk}")
         return Response(read_serializer.data, status=status.HTTP_200_OK)
 
+    @extend_schema(
+        summary="Видалити платівку",
+        description="Видаляє платівку з бази. Доступно лише адміністраторам (is_staff).",
+        responses={
+            204: OpenApiResponse(description="Платівку успішно видалено"),
+            401: OpenApiResponse(description="Необхідна автентифікація"),
+            403: OpenApiResponse(description="Доступ заборонено"),
+            404: OpenApiResponse(description="Платівку не знайдено"),
+        },
+        tags=["Records"],
+    )
     def delete(self, request, pk):
         record = self.get_object(pk)
         if not record:
+            logger.warning(
+                f"Адміністратор '{request.user.username}' намагався видалити неіснуючу платівку ID={pk}"
+            )
             return error_response(
                 "Платівку не знайдено", status_code=status.HTTP_404_NOT_FOUND
             )
 
         record.delete()
+        logger.info(
+            f"Адміністратор '{request.user.username}' видалив платівку ID={pk} ('{record.title}')"
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)
